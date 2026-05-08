@@ -1,0 +1,87 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.backends.legacy:build"
+
+[project]
+name            = "neurolight"
+version         = "0.1.0"
+description     = "Spatial searchlight correlation between neural signals and gene expression in volumetric brain atlas space"
+readme          = "README.md"
+license         = { text = "MIT" }
+authors         = [{ name = "Kentaro", email = "ken1223@uw.edu" }]
+requires-python = ">=3.9"
+
+keywords = [
+    "neuroscience", "searchlight", "gene-expression",
+    "brain-atlas", "zarr", "dask", "MRI", "correlation",
+]
+
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Topic :: Scientific/Engineering :: Medical Science Apps.",
+]
+
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "zarr>=2.14",
+    "dask[array]>=2023.1",
+    "matplotlib>=3.7",
+]
+
+[project.optional-dependencies]
+interactive = ["plotly>=5.0"]
+dev = [
+    "pytest>=7.0",
+    "pytest-cov>=4.0",
+    "ruff>=0.1",
+    "mypy>=1.0",
+]
+all = ["neurolight[interactive,dev]"]
+
+[project.urls]
+Homepage      = "https://github.com/ken1223/neurolight"
+Repository    = "https://github.com/ken1223/neurolight"
+"Bug Tracker" = "https://github.com/ken1223/neurolight/issues"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["neurolight*"]
+
+# ---------------------------------------------------------------------------
+# Ruff (linting + formatting)
+# ---------------------------------------------------------------------------
+[tool.ruff]
+line-length    = 100
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "N"]
+ignore = ["E501"]  # handled by formatter
+
+# ---------------------------------------------------------------------------
+# Pytest
+# ---------------------------------------------------------------------------
+[tool.pytest.ini_options]
+testpaths    = ["tests"]
+addopts      = "-v --tb=short"
+filterwarnings = ["ignore::DeprecationWarning"]
+
+# ---------------------------------------------------------------------------
+# Coverage
+# ---------------------------------------------------------------------------
+[tool.coverage.run]
+source = ["neurolight"]
+omit   = ["tests/*", "examples/*"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false

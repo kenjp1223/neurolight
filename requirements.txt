@@ -1,0 +1,17 @@
+# Core runtime dependencies
+numpy>=1.24
+scipy>=1.10
+zarr>=2.14
+dask[array]>=2023.1
+matplotlib>=3.7
+
+# Optional: interactive plots
+plotly>=5.0
+
+# Optional: your brainviz package
+# brainviz @ git+https://github.com/ken1223/brainviz.git
+
+# Development
+pytest>=7.0
+pytest-cov>=4.0
+ruff>=0.1
