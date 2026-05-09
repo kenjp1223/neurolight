@@ -761,10 +761,16 @@ def plot_glass_brain(
 
     for ax_i, axis in enumerate([0, 1, 2]):
         abs_map = np.abs(r_map)
-        idx_max = np.nanargmax(abs_map, axis=axis)
+        # Replace all-NaN slices (outside brain mask) with 0 so nanargmax
+        # doesn't raise; those columns will project as 0/NaN anyway.
+        safe_abs = np.where(np.isnan(abs_map), 0.0, abs_map)
+        idx_max = np.argmax(safe_abs, axis=axis)
         proj    = np.take_along_axis(
             r_map, np.expand_dims(idx_max, axis=axis), axis=axis
         ).squeeze(axis=axis)
+        # Voxels where the entire column was NaN stay NaN in the projection
+        all_nan_col = np.all(np.isnan(r_map), axis=axis)
+        proj = np.where(all_nan_col, np.nan, proj)
 
         if p_map is not None:
             p_proj      = np.nanmin(p_map, axis=axis)

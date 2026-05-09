@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
-build-backend = "setuptools.backends.legacy:build"
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
 
 [project]
 name            = "neurolight"
@@ -35,17 +35,25 @@ dependencies = [
     "zarr>=2.14",
     "dask[array]>=2023.1",
     "matplotlib>=3.7",
+    "tifffile>=2024.8.30",
+    "pandas>=2.3.3",
 ]
 
 [project.optional-dependencies]
 interactive = ["plotly>=5.0"]
+notebooks = [
+    "jupyter>=1.0",
+    "jupyterlab>=4.0",
+    "ipykernel>=6.0",
+    "ipywidgets>=8.0",
+]
 dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
     "ruff>=0.1",
     "mypy>=1.0",
 ]
-all = ["neurolight[interactive,dev]"]
+all = ["neurolight[interactive,notebooks,dev]"]
 
 [project.urls]
 Homepage      = "https://github.com/ken1223/neurolight"
@@ -56,32 +64,26 @@ Repository    = "https://github.com/ken1223/neurolight"
 where = ["."]
 include = ["neurolight*"]
 
-# ---------------------------------------------------------------------------
-# Ruff (linting + formatting)
-# ---------------------------------------------------------------------------
 [tool.ruff]
 line-length    = 100
 target-version = "py39"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "N"]
-ignore = ["E501"]  # handled by formatter
+ignore = ["E501"]
 
-# ---------------------------------------------------------------------------
-# Pytest
-# ---------------------------------------------------------------------------
 [tool.pytest.ini_options]
 testpaths    = ["tests"]
 addopts      = "-v --tb=short"
 filterwarnings = ["ignore::DeprecationWarning"]
 
-# ---------------------------------------------------------------------------
-# Coverage
-# ---------------------------------------------------------------------------
 [tool.coverage.run]
 source = ["neurolight"]
 omit   = ["tests/*", "examples/*"]
 
 [tool.coverage.report]
+show_missing = true
+skip_covered = false
+eport]
 show_missing = true
 skip_covered = false

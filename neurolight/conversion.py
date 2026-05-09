@@ -29,23 +29,27 @@ from typing import Optional, Tuple, Union
 
 import numpy as np
 import zarr
-from zarr.codecs import BloscCodec
+
+# Detect zarr major version once so the rest of the module can branch cleanly.
+_ZARR_V3 = int(zarr.__version__.split(".")[0]) >= 3
+
+if _ZARR_V3:
+    from zarr.codecs import BloscCodec, BytesCodec
 
 
 # ---------------------------------------------------------------------------
-# Default compressor
+# Default compressor / codec
 # ---------------------------------------------------------------------------
 
-def _default_compressor() -> BloscCodec:
+def _default_compressor():
     """
     LZ4 via Blosc: decompresses at ~4 GB/s (faster than most disk reads)
     and achieves good ratios on smooth brain-signal data.
+
+    Returns a BloscCodec (zarr v3) or zarr.Blosc (zarr v2).
     """
-    return BloscCodec(cname="lz4", clevel=5, shuffle="bitshuffle")
-
-
-def _legacy_compressor():
-    """Fallback for zarr v2."""
+    if _ZARR_V3:
+        return BloscCodec(cname="lz4", clevel=5, shuffle="bitshuffle")
     try:
         return zarr.Blosc(cname="lz4", clevel=5, shuffle=2)
     except Exception:
@@ -183,12 +187,26 @@ def to_zarr(
         try:
             compressor = _default_compressor()
         except Exception:
-            compressor = _legacy_compressor()
+            compressor = None
 
     mode = "w" if overwrite else "w-"
 
-    try:
-        # zarr v3 API
+    if _ZARR_V3:
+        # zarr v3 codec pipeline: BytesCodec (ArrayBytesCodec, required) +
+        # BloscCodec (BytesBytesCodec, optional compression).
+        codec_list = [BytesCodec()]
+        if compressor is not None:
+            codec_list.append(compressor)
+        store = zarr.open_array(
+            str(path),
+            mode=mode,
+            shape=array.shape,
+            chunk_shape=chunks,
+            dtype=dtype,
+            codecs=codec_list,
+        )
+    else:
+        # zarr v2: compressor kwarg, chunks kwarg
         store = zarr.open(
             str(path),
             mode=mode,
@@ -196,15 +214,6 @@ def to_zarr(
             chunks=chunks,
             dtype=dtype,
             compressor=compressor,
-        )
-    except TypeError:
-        # zarr v2 fallback
-        store = zarr.open(
-            str(path),
-            mode=mode,
-            shape=array.shape,
-            chunks=chunks,
-            dtype=dtype,
         )
 
     # Write in chunks to avoid materialising the full cast array in RAM
@@ -239,21 +248,34 @@ def zarr_info(path: Union[str, Path]) -> dict:
     dict with keys: shape, chunks, dtype, nbytes_stored, compressor
     """
     store = zarr.open(str(path), mode="r")
+
+    # zarr v3: nbytes_stored is a callable method; zarr v2: it is a property.
+    nbytes_stored_raw = store.nbytes_stored
+    nbytes_stored = nbytes_stored_raw() if callable(nbytes_stored_raw) else nbytes_stored_raw
+
+    nbytes = store.nbytes
+
     info = {
         "path": str(path),
         "shape": store.shape,
         "chunks": store.chunks,
         "dtype": str(store.dtype),
-        "nbytes_stored": store.nbytes_stored,
-        "nbytes_uncompressed": store.nbytes,
+        "nbytes_stored": nbytes_stored,
+        "nbytes_uncompressed": nbytes,
         "compression_ratio": (
-            store.nbytes / store.nbytes_stored if store.nbytes_stored > 0 else float("nan")
+            nbytes / nbytes_stored if nbytes_stored and nbytes_stored > 0 else float("nan")
         ),
     }
+
+    # compressor is a zarr v2 concept; in v3 use codecs instead
     try:
         info["compressor"] = str(store.compressor)
     except Exception:
-        info["compressor"] = "unknown"
+        try:
+            info["compressor"] = str(store.metadata.codecs)
+        except Exception:
+            info["compressor"] = "unknown"
+
     return info
 
 

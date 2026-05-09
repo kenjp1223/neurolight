@@ -39,6 +39,8 @@ import zarr
 from scipy.ndimage import convolve, uniform_filter
 from scipy.signal import fftconvolve
 
+_ZARR_V3 = int(zarr.__version__.split(".")[0]) >= 3
+
 from .kernels import BaseKernel, BoxKernel, SphereKernel, make_kernel
 
 
@@ -269,7 +271,14 @@ class SearchlightCorrelation:
         """Load a source (zarr path or numpy array) as a Dask array."""
         if isinstance(source, (str, Path)):
             z = zarr.open(str(source), mode="r")
-            arr = da.from_zarr(z)
+            if _ZARR_V3:
+                # da.from_zarr() uses the zarr v2 chunk-reading protocol and
+                # silently returns zeros when passed a zarr v3 Array object.
+                # da.from_array() uses the numpy-compatible __getitem__ interface
+                # which works correctly with zarr v3.
+                arr = da.from_array(z, chunks="auto")
+            else:
+                arr = da.from_zarr(z)
         elif isinstance(source, np.ndarray):
             arr = da.from_array(source, chunks="auto")
         elif isinstance(source, da.Array):
@@ -351,17 +360,6 @@ class SearchlightCorrelation:
             depth_4d = {0: 0, 1: self.radius, 2: self.radius, 3: self.radius}
             boundary  = {0: "none", 1: "reflect", 2: "reflect", 3: "reflect"}
 
-            r_da = da.map_overlap(
-                lambda n, g: _chunk_fn_4d(n, g, kernel_obj, kernel_size, kernel_norm),
-                neuro,
-                gene,
-                depth={0: self.radius, 1: self.radius, 2: self.radius},  # neuro is 3D
-                # gene uses depth_4d — handled by align_dataframes=False below
-                align_dataframes=False,
-                dtype=np.float32,
-            )
-            # Simpler and correct: map_overlap over a tuple — use dask.array.blockwise
-            # for 4D+3D mixed case; fall back to explicit aligned approach:
             r_da = self._map_overlap_multigene(neuro, gene, kernel_obj, kernel_size, kernel_norm)
         else:
             r_da = da.map_overlap(
@@ -429,7 +427,12 @@ class SearchlightCorrelation:
         def _unpack_and_compute(block):
             n_block = block[0]           # (Z+halo, Y+halo, X+halo)
             g_block = block[1:]          # (n_genes, Z+halo, Y+halo, X+halo)
-            return _chunk_fn_4d(n_block, g_block, kernel, kernel_size, kernel_norm)
+            r_genes = _chunk_fn_4d(n_block, g_block, kernel, kernel_size, kernel_norm)
+            # Prepend a zero placeholder so axis-0 size stays (1 + n_genes).
+            # map_overlap requires the function output to have the same axis-0
+            # size as the input block; r_da[1:] removes it afterwards.
+            dummy = np.zeros_like(r_genes[:1])
+            return np.concatenate([dummy, r_genes], axis=0)
 
         r_da = da.map_overlap(
             _unpack_and_compute,
@@ -439,7 +442,7 @@ class SearchlightCorrelation:
             dtype=np.float32,
             trim=True,
         )
-        # Remove the neuro row from output (its first slice is meaningless)
+        # Drop the placeholder neuro row; remaining rows are the gene r-maps.
         return r_da[1:]
 
     @staticmethod
@@ -453,9 +456,15 @@ class SearchlightCorrelation:
         path = Path(path)
         mode = "w" if overwrite else "w-"
         root = zarr.open_group(str(path), mode=mode)
-        root.create_dataset("r_map", data=r_map, chunks=True, overwrite=overwrite)
-        if p_map is not None:
-            root.create_dataset("p_map", data=p_map, chunks=True, overwrite=overwrite)
+        if _ZARR_V3:
+            # zarr v3: create_dataset removed; use create_array
+            root.create_array("r_map", data=r_map, overwrite=overwrite)
+            if p_map is not None:
+                root.create_array("p_map", data=p_map, overwrite=overwrite)
+        else:
+            root.create_dataset("r_map", data=r_map, chunks=True, overwrite=overwrite)
+            if p_map is not None:
+                root.create_dataset("p_map", data=p_map, chunks=True, overwrite=overwrite)
         print(f"[neurolight] Results saved → {path}")
 
     # -- convenience --------------------------------------------------------
