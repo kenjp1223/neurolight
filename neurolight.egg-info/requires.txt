@@ -5,6 +5,9 @@ dask[array]>=2023.1
 matplotlib>=3.7
 tifffile>=2024.8.30
 pandas>=2.3.3
+seaborn>=0.13.2
+adjusttext>=1.3.0
+brain-vis
 
 [all]
 neurolight[dev,interactive,notebooks]

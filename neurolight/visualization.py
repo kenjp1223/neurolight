@@ -93,8 +93,12 @@ except ImportError:
 # Shared helpers
 # ---------------------------------------------------------------------------
 
-AXIS_NAMES   = {0: "Coronal",  1: "Sagittal", 2: "Axial"}
-AXIS_LABELS  = {0: ("Y", "X"), 1: ("Z", "X"), 2: ("Z", "Y")}
+# Allen CCF convention: dim0 = A-P, dim1 = D-V, dim2 = L-R
+# Slicing along axis i produces a 2-D plane perpendicular to that axis.
+AXIS_NAMES  = {0: "Coronal",       1: "Horizontal",  2: "Sagittal"}
+AXIS_LABELS = {0: ("D-V", "L-R"),  1: ("A-P", "L-R"), 2: ("A-P", "D-V")}
+# For a (Z, Y, X) volume each slice already has the correct dim order for
+# imshow WITHOUT transposing: axis-0 slice → (Y, X) = (D-V, L-R); etc.
 
 
 def _diverging_norm(vmin: float = -1.0, vmax: float = 1.0):
@@ -581,9 +585,9 @@ def plot_atlas_interactive(
 def plot_slices(
     r_map: np.ndarray,
     p_map: Optional[np.ndarray] = None,
-    axis: int = 2,
+    axis: int = 0,
     indices: Optional[Sequence[int]] = None,
-    n_slices: int = 9,
+    n_slices: int = 12,
     alpha_threshold: float = 0.05,
     vmin: float = -1.0,
     vmax: float = 1.0,
@@ -636,13 +640,15 @@ def plot_slices(
 
     for ax, idx in zip(axes, indices):
         slc = _take_slice(r_map, axis, idx)
-        ax.imshow(slc.T, cmap=cmap, norm=norm, origin="lower", aspect="equal")
+        # No transpose: a (Z,Y,X) slice already has the right axis order for
+        # imshow.  axis=0 → (Y,X)=(D-V,L-R); axis=1 → (Z,X)=(A-P,L-R); etc.
+        ax.imshow(slc, cmap=cmap, norm=norm, origin="lower", aspect="equal")
 
         if p_map is not None:
             insig   = _take_slice(p_map, axis, idx) > alpha_threshold
             overlay = np.ones((*slc.shape, 4))
             overlay[..., 3] = np.where(insig | np.isnan(slc), 0.45, 0)
-            ax.imshow(overlay.swapaxes(0, 1), origin="lower", aspect="equal")
+            ax.imshow(overlay, origin="lower", aspect="equal")
 
         ax.set_xlabel(AXIS_LABELS[axis][1], fontsize=8)
         ax.set_ylabel(AXIS_LABELS[axis][0], fontsize=8)
@@ -702,13 +708,13 @@ def plot_orthogonal(
 
     for ax_i, (axis, idx) in enumerate(zip([0, 1, 2], center)):
         slc = _take_slice(r_map, axis, idx)
-        axes[ax_i].imshow(slc.T, cmap=cmap, norm=norm, origin="lower", aspect="equal")
+        axes[ax_i].imshow(slc, cmap=cmap, norm=norm, origin="lower", aspect="equal")
 
         if p_map is not None:
             insig   = _take_slice(p_map, axis, idx) > alpha_threshold
             overlay = np.ones((*slc.shape, 4))
             overlay[..., 3] = np.where(insig | np.isnan(slc), 0.45, 0)
-            axes[ax_i].imshow(overlay.swapaxes(0, 1), origin="lower", aspect="equal")
+            axes[ax_i].imshow(overlay, origin="lower", aspect="equal")
 
         axes[ax_i].set_title(f"{AXIS_NAMES[axis]}  idx={idx}", fontsize=10)
         axes[ax_i].axis("off")
@@ -777,7 +783,7 @@ def plot_glass_brain(
             proj        = proj.copy()
             proj[p_proj > alpha_threshold] = np.nan
 
-        axes[ax_i].imshow(proj.T, cmap=cmap, norm=norm, origin="lower", aspect="equal")
+        axes[ax_i].imshow(proj, cmap=cmap, norm=norm, origin="lower", aspect="equal")
         axes[ax_i].set_title(plane_names[ax_i], fontsize=10)
         axes[ax_i].axis("off")
 
@@ -795,7 +801,7 @@ def plot_glass_brain(
 def plot_gene_comparison(
     r_maps: np.ndarray,
     gene_names: Optional[List[str]] = None,
-    axis: int = 2,
+    axis: int = 0,
     slice_index: Optional[int] = None,
     max_genes: int = 16,
     vmin: float = -1.0,
@@ -839,7 +845,7 @@ def plot_gene_comparison(
 
     for i in range(n_genes):
         slc = _take_slice(r_maps[i], axis, idx)
-        axes[i].imshow(slc.T, cmap=cmap, norm=norm, origin="lower", aspect="equal")
+        axes[i].imshow(slc, cmap=cmap, norm=norm, origin="lower", aspect="equal")
         axes[i].set_title(gene_names[i], fontsize=9)
         axes[i].axis("off")
 
@@ -931,7 +937,7 @@ def plot_histogram(
 
 def plot_interactive(
     r_map: np.ndarray,
-    axis: int = 2,
+    axis: int = 0,
     title: str = "Searchlight r-map",
 ) -> "go.Figure":
     """
@@ -958,7 +964,7 @@ def plot_interactive(
     frames = [
         go.Frame(
             data=[go.Heatmap(
-                z          = _take_slice(r_map, axis, i).T,
+                z          = _take_slice(r_map, axis, i),
                 colorscale = "RdBu_r",
                 zmin       = vmin,
                 zmax       = vmax,
@@ -969,7 +975,7 @@ def plot_interactive(
         for i in range(n_slices)
     ]
 
-    init_slc = _take_slice(r_map, axis, n_slices // 2).T
+    init_slc = _take_slice(r_map, axis, n_slices // 2)
     fig = go.Figure(
         data=[go.Heatmap(
             z          = init_slc,

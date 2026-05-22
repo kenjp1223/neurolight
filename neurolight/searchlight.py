@@ -232,11 +232,15 @@ class SearchlightCorrelation:
         mask: Optional[np.ndarray] = None,
         n_workers: int = -1,
         scheduler: str = "threads",
+        gene_chunk_size: Optional[int] = None,
+        gene_names: Optional[list] = None,
     ) -> None:
         self.radius = radius
         self.mask = mask
         self.n_workers = n_workers
         self.scheduler = scheduler
+        self.gene_chunk_size = gene_chunk_size  # None = auto-size from memory
+        self.gene_names = gene_names            # stored in output metadata
 
         # Resolve kernel
         if isinstance(kernel, str):
@@ -297,22 +301,51 @@ class SearchlightCorrelation:
 
     # -- rechunking helpers -------------------------------------------------
 
+    def _auto_gene_chunk_size(self, spatial_chunk: tuple, target_gb: float = 2.0) -> int:
+        """
+        Estimate genes-per-batch so each Dask task uses at most target_gb RAM.
+
+        Memory per task ≈ (1 + B) × (cz+2r) × (cy+2r) × (cx+2r) × 8 bytes
+        The '+1' accounts for the neuro row stacked alongside B gene rows.
+        """
+        r = self.radius
+        cz, cy, cx = spatial_chunk
+        voxels = (cz + 2 * r) * (cy + 2 * r) * (cx + 2 * r)
+        bytes_per_row = voxels * 8  # float64 during convolution
+        target_bytes = target_gb * 1e9
+        B = max(1, int(target_bytes / bytes_per_row) - 1)
+        return min(B, self._n_genes)
+
     def _rechunk_for_overlap(self) -> Tuple[da.Array, da.Array]:
         """
-        Rechunk arrays so spatial dims have uniform chunks and all genes
-        are in a single gene-axis chunk (for maximum gene parallelism).
+        Rechunk arrays to uniform spatial chunks sized for efficient map_overlap.
+
+        Dask's chunks="auto" often merges small zarr chunks into huge blocks,
+        leaving too few tasks for parallelism.  We instead target chunks of
+        ~6 kernel-widths per axis so there are plenty of spatial tasks while
+        keeping per-task memory reasonable.
+
+        Target chunk size = kernel_size * 6  (≈ 66 voxels for radius=5)
+        With halo:   task size = (chunk + 2*radius)^3 per spatial task
         """
-        # Infer spatial chunk size from the neuro array
-        spatial_chunks = self._neuro_da.chunks
-        c0, c1, c2 = (
-            int(np.median(c)) for c in spatial_chunks
+        ks    = self.kernel.kernel_size          # e.g. 11 for radius=5
+        shape = self._neuro_da.shape             # (Z, Y, X)
+
+        # Cap at the actual volume dimension so we don't over-chunk
+        c0 = min(ks * 6, shape[0])
+        c1 = min(ks * 6, shape[1])
+        c2 = min(ks * 6, shape[2])
+
+        n_tasks = (shape[0] // c0) * (shape[1] // c1) * (shape[2] // c2)
+        print(
+            f"[neurolight] spatial chunks: {c0}×{c1}×{c2}  "
+            f"(~{n_tasks} spatial tasks)"
         )
 
         neuro = self._neuro_da.rechunk({0: c0, 1: c1, 2: c2})
 
         if self._is_multigene:
-            n_genes = self._gene_da.shape[0]
-            gene = self._gene_da.rechunk({0: n_genes, 1: c0, 2: c1, 3: c2})
+            gene = self._gene_da.rechunk({0: "auto", 1: c0, 2: c1, 3: c2})
         else:
             gene = self._gene_da.rechunk({0: c0, 1: c1, 2: c2})
 
@@ -348,19 +381,25 @@ class SearchlightCorrelation:
         from .stats import pvalues_from_r
 
         neuro, gene = self._rechunk_for_overlap()
-        depth = {i: self.radius for i in range(-3, 0)}  # spatial dims
 
-        kernel_size   = self.kernel.kernel_size
-        kernel_norm   = self.kernel.normalized
-        kernel_obj    = self.kernel
+        kernel_size = self.kernel.kernel_size
+        kernel_norm = self.kernel.normalized
+        kernel_obj  = self.kernel
+
+        # Auto-size gene_chunk_size now that we know the spatial chunk shape
+        if self._is_multigene and self.gene_chunk_size is None:
+            c0, c1, c2 = (int(np.median(c)) for c in neuro.chunks)
+            self.gene_chunk_size = self._auto_gene_chunk_size((c0, c1, c2))
+            print(
+                f"[neurolight] gene_chunk_size auto-set to {self.gene_chunk_size} "
+                f"(spatial chunk ~{c0}×{c1}×{c2})"
+            )
 
         # Build the map_overlap call
         if self._is_multigene:
-            # gene: (n_genes, Z, Y, X) — halo only on spatial dims
-            depth_4d = {0: 0, 1: self.radius, 2: self.radius, 3: self.radius}
-            boundary  = {0: "none", 1: "reflect", 2: "reflect", 3: "reflect"}
-
-            r_da = self._map_overlap_multigene(neuro, gene, kernel_obj, kernel_size, kernel_norm)
+            r_da = self._map_overlap_multigene(
+                neuro, gene, kernel_obj, kernel_size, kernel_norm
+            )
         else:
             r_da = da.map_overlap(
                 lambda n, g: _chunk_fn_3d(n, g, kernel_obj, kernel_size, kernel_norm),
@@ -393,7 +432,7 @@ class SearchlightCorrelation:
 
         # Persist to disk
         if output_path is not None:
-            self._save(r_map, p_map, output_path, overwrite)
+            self._save(r_map, p_map, output_path, overwrite, self.gene_names)
 
         return r_map, p_map
 
@@ -406,44 +445,77 @@ class SearchlightCorrelation:
         kernel_norm: np.ndarray,
     ) -> da.Array:
         """
-        Handle the mixed 3-D neuro + 4-D gene case by broadcasting neuro
-        to match the gene array's chunk structure.
+        Gene-batched Dask map_overlap for the 4-D gene case.
 
-        Strategy: tile neuro to (1, Z, Y, X), concatenate with genes along
-        axis-0, then split inside the chunk function. This lets us use a
-        single map_overlap call on a purely 4-D array.
+        Genes are processed in batches of `self.gene_chunk_size` to bound
+        per-task memory.  For each batch of B genes:
+
+          1. Stack neuro (1, Z, Y, X) with the batch (B, Z, Y, X) into a
+             single (1+B, Z, Y, X) array where axis-0 is ONE chunk.
+          2. Run map_overlap with depth=radius on spatial axes, depth=0 on
+             the gene axis — each Dask task receives (1+B, cz+2r, cy+2r, cx+2r).
+          3. Unpack neuro from row 0, compute r for B genes, return (B, cz, cy, cx).
+          4. A dummy row is prepended inside the function to satisfy map_overlap's
+             requirement that output axis-0 size == input axis-0 size; it is
+             stripped with [1:] after.
+
+        Batches are concatenated lazily so the full graph is built before
+        compute() is called, allowing Dask to schedule spatial chunks in
+        parallel across batches.
+
+        Memory per task ≈ (1+B) × (cz+2r) × (cy+2r) × (cx+2r) × 8 bytes.
         """
-        # Expand neuro to 4-D: (1, Z, Y, X)
-        neuro_4d = neuro[np.newaxis]  # dask supports this
-        neuro_4d = neuro_4d.rechunk(
-            {0: 1, 1: genes.chunks[1][0], 2: genes.chunks[2][0], 3: genes.chunks[3][0]}
-        )
+        n_genes = genes.shape[0]
+        B       = self.gene_chunk_size
 
-        # Stack along axis-0: (1 + n_genes, Z, Y, X)
-        stacked = da.concatenate([neuro_4d, genes], axis=0)
+        c0, c1, c2 = (int(np.median(c)) for c in neuro.chunks)
+        neuro_rc = neuro.rechunk({0: c0, 1: c1, 2: c2})
 
-        depth_4d = (0, self.radius, self.radius, self.radius)
+        depth4    = {0: 0, 1: self.radius, 2: self.radius, 3: self.radius}
+        boundary4 = {0: "none", 1: "reflect", 2: "reflect", 3: "reflect"}
 
-        def _unpack_and_compute(block):
-            n_block = block[0]           # (Z+halo, Y+halo, X+halo)
-            g_block = block[1:]          # (n_genes, Z+halo, Y+halo, X+halo)
-            r_genes = _chunk_fn_4d(n_block, g_block, kernel, kernel_size, kernel_norm)
-            # Prepend a zero placeholder so axis-0 size stays (1 + n_genes).
-            # map_overlap requires the function output to have the same axis-0
-            # size as the input block; r_da[1:] removes it afterwards.
-            dummy = np.zeros_like(r_genes[:1])
-            return np.concatenate([dummy, r_genes], axis=0)
+        r_parts = []
+        n_batches = (n_genes + B - 1) // B
+        for batch_idx, start in enumerate(range(0, n_genes, B)):
+            end = min(start + B, n_genes)
+            b   = end - start
 
-        r_da = da.map_overlap(
-            _unpack_and_compute,
-            stacked,
-            depth={0: 0, 1: self.radius, 2: self.radius, 3: self.radius},
-            boundary={0: "none", 1: "reflect", 2: "reflect", 3: "reflect"},
-            dtype=np.float32,
-            trim=True,
-        )
-        # Drop the placeholder neuro row; remaining rows are the gene r-maps.
-        return r_da[1:]
+            # Lazy gene slice — no data loaded until compute()
+            gene_batch = genes[start:end].rechunk({0: b, 1: c0, 2: c1, 3: c2})
+
+            # Stack: (1+b, Z, Y, X) all in one axis-0 chunk so each Dask
+            # task sees neuro (row 0) alongside all b gene rows.
+            neuro_4d = neuro_rc[np.newaxis]               # (1, Z, Y, X)
+            stacked  = da.concatenate([neuro_4d, gene_batch], axis=0)
+            stacked  = stacked.rechunk({0: b + 1, 1: c0, 2: c1, 3: c2})
+
+            # Capture loop variables in defaults to avoid late-binding bugs
+            def _unpack(block,
+                        _k=kernel, _ks=kernel_size, _kn=kernel_norm):
+                n_block = block[0]    # (cz+2r, cy+2r, cx+2r)
+                g_block = block[1:]   # (b, cz+2r, cy+2r, cx+2r)
+                r = _chunk_fn_4d(n_block, g_block, _k, _ks, _kn)
+                # Prepend dummy so output axis-0 == input axis-0 (map_overlap req.)
+                dummy = np.zeros_like(r[:1])
+                return np.concatenate([dummy, r], axis=0)
+
+            r_stacked = da.map_overlap(
+                _unpack,
+                stacked,
+                depth=depth4,
+                boundary=boundary4,
+                dtype=np.float32,
+                trim=True,
+            )
+            r_parts.append(r_stacked[1:])   # drop dummy neuro placeholder
+
+            if n_batches > 1:
+                print(
+                    f"[neurolight]   gene batch {batch_idx + 1}/{n_batches} "
+                    f"genes [{start}:{end}] queued"
+                )
+
+        return da.concatenate(r_parts, axis=0)   # (n_genes, Z, Y, X) lazy
 
     @staticmethod
     def _save(
@@ -451,13 +523,15 @@ class SearchlightCorrelation:
         p_map: Optional[np.ndarray],
         path: Union[str, Path],
         overwrite: bool,
+        gene_names: Optional[list] = None,
     ) -> None:
-        """Save r_map and optionally p_map to a Zarr group."""
+        """Save r_map, p_map, and metadata to a Zarr group."""
+        import json, datetime
         path = Path(path)
         mode = "w" if overwrite else "w-"
         root = zarr.open_group(str(path), mode=mode)
+
         if _ZARR_V3:
-            # zarr v3: create_dataset removed; use create_array
             root.create_array("r_map", data=r_map, overwrite=overwrite)
             if p_map is not None:
                 root.create_array("p_map", data=p_map, overwrite=overwrite)
@@ -465,7 +539,19 @@ class SearchlightCorrelation:
             root.create_dataset("r_map", data=r_map, chunks=True, overwrite=overwrite)
             if p_map is not None:
                 root.create_dataset("p_map", data=p_map, chunks=True, overwrite=overwrite)
+
+        # Write metadata as zarr group attributes (JSON-serialisable)
+        n_genes = r_map.shape[0] if r_map.ndim == 4 else 1
+        meta = {
+            "created":    datetime.datetime.now().isoformat(timespec="seconds"),
+            "r_map_shape": list(r_map.shape),
+            "n_genes":    n_genes,
+            "gene_names": gene_names if gene_names is not None else [],
+            "has_pmap":   p_map is not None,
+        }
+        root.attrs.update(meta)
         print(f"[neurolight] Results saved → {path}")
+        print(f"[neurolight] Metadata: {json.dumps(meta, indent=2)}")
 
     # -- convenience --------------------------------------------------------
 
@@ -478,13 +564,15 @@ class SearchlightCorrelation:
         return self._n_genes
 
     def __repr__(self) -> str:
+        gc = self.gene_chunk_size if self.gene_chunk_size is not None else "auto"
         return (
             f"SearchlightCorrelation(\n"
-            f"  volume      = {self.volume_shape},\n"
-            f"  n_genes     = {self.n_genes},\n"
-            f"  kernel      = {self.kernel},\n"
-            f"  scheduler   = {self.scheduler},\n"
-            f"  n_workers   = {self.n_workers}\n"
+            f"  volume          = {self.volume_shape},\n"
+            f"  n_genes         = {self.n_genes},\n"
+            f"  kernel          = {self.kernel},\n"
+            f"  gene_chunk_size = {gc},\n"
+            f"  scheduler       = {self.scheduler},\n"
+            f"  n_workers       = {self.n_workers}\n"
             f")"
         )
 

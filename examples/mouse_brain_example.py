@@ -184,12 +184,11 @@ viz = nl.SearchlightViz(
     gene_names = gene_names,
 )
 
-# Grid of axial slices for gene 0
+# Grid of coronal slices for gene 0 (axis=0 default)
 viz.slices(
-    axis            = 2,
-    n_slices        = 9,
+    n_slices        = 12,
     alpha_threshold = 0.05,
-    title           = f"Searchlight r-map ({gene_names[0]})  |  axial slices",
+    title           = f"Searchlight r-map ({gene_names[0]})  |  coronal slices",
     save_path       = OUT_DIR / "slices_gene0.png",
 )
 

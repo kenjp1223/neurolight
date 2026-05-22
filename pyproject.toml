@@ -37,6 +37,9 @@ dependencies = [
     "matplotlib>=3.7",
     "tifffile>=2024.8.30",
     "pandas>=2.3.3",
+    "seaborn>=0.13.2",
+    "adjusttext>=1.3.0",
+    "brain-vis",
 ]
 
 [project.optional-dependencies]
@@ -84,6 +87,6 @@ omit   = ["tests/*", "examples/*"]
 [tool.coverage.report]
 show_missing = true
 skip_covered = false
-eport]
-show_missing = true
-skip_covered = false
+
+[tool.uv.sources]
+brain-vis = { git = "https://github.com/kenjp1223/brainvis" }
